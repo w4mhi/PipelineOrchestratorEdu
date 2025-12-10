@@ -48,7 +48,7 @@ This project is an educational tool for understanding:
 │   STAGE 1       │     │   STAGE 2       │     │   STAGE 3       │
 │   Generator     │────▶│   Processor     │────▶│   Aggregator    │
 │                 │     │                 │     │                 │
-│  🎲 2 workers   │     │  ⚡ 2 fast      │     │  🐢 2 workers   │
+│  🎲 2 workers   │     │  ⚡ 2 fast       │     │  🐢 2 workers    │
 │                 │     │  🐢 3 slow      │     │                 │
 └────────┬────────┘     └────────┬────────┘     └────────┬────────┘
          │                       │                       │
