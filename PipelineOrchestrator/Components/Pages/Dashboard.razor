@@ -1,0 +1,329 @@
+@page "/"
+@rendermode InteractiveServer
+@using Microsoft.AspNetCore.SignalR.Client
+@using PipelineOrchestrator.Models
+@using PipelineOrchestrator.Services
+@implements IAsyncDisposable
+
+<PageTitle>Pipeline Orchestrator</PageTitle>
+
+<div class="dashboard-container" role="main" aria-label="Pipeline Orchestrator Dashboard">
+    <h1>Intelligent Pipeline Orchestrator</h1>
+    
+    @if (_pipelineState != null)
+    {
+        <div class="pipeline-controls" role="toolbar" aria-label="Pipeline controls">
+            <div class="pipeline-status @GetPipelineStateClass()" role="status" aria-live="polite">
+                <strong>Status:</strong> @_pipelineState.CurrentState.ToString()
+            </div>
+            
+            @if (_pipelineState.CurrentState == PipelineState.Running)
+            {
+                <button class="control-button stop-button" @onclick="StopPipeline" disabled="@_isProcessing"
+                        aria-label="Stop the pipeline">
+                    🛑 Stop Pipeline
+                </button>
+            }
+            
+            @if (_pipelineState.CurrentState == PipelineState.Stopped)
+            {
+                <button class="control-button start-button" @onclick="StartPipeline" disabled="@_isProcessing"
+                        aria-label="Restart the application">
+                    ▶️ Restart Application
+                </button>
+            }
+            
+            @if (_pipelineState.CurrentState == PipelineState.ShuttingDown)
+            {
+                <div class="shutdown-message" role="alert" aria-live="assertive">
+                    ⏳ Pipeline is shutting down...
+                </div>
+            }
+        </div>
+        
+        <div class="metrics-header" role="region" aria-label="Pipeline metrics summary">
+            <div class="metric-card" role="group" aria-label="Throughput metric">
+                <span class="metric-label">Total Throughput</span>
+                <span class="metric-value" aria-live="polite">@_pipelineState.TotalThroughputPerMinute.ToString("F1") tasks/min</span>
+            </div>
+            <div class="metric-card" role="group" aria-label="Healthy workers metric">
+                <span class="metric-label">Healthy Workers</span>
+                <span class="metric-value healthy" aria-live="polite">@_pipelineState.TotalHealthyWorkers</span>
+            </div>
+            <div class="metric-card" role="group" aria-label="Unhealthy workers metric">
+                <span class="metric-label">Unhealthy Workers</span>
+                <span class="metric-value unhealthy" aria-live="polite">@_pipelineState.TotalUnhealthyWorkers</span>
+            </div>
+        </div>
+
+        <div class="pipeline-visualization-container" role="region" aria-label="Pipeline stages visualization">
+            <div class="pipeline-visualization">
+                @for (int i = 0; i < _pipelineState.Stages.Count; i++)
+                {
+                    var stage = _pipelineState.Stages[i];
+                    var isFirstStage = i == 0;
+                    var isLastStage = i == _pipelineState.Stages.Count - 1;
+                    
+                    <div class="stage-box" role="region" aria-label="@stage.Name stage">
+                        <h3>@stage.Name</h3>
+                        <div class="stage-metrics">
+                            <p><strong>Workers:</strong> @stage.WorkerCount (@stage.HealthyWorkerCount healthy)</p>
+                            
+                            @* Show input queue for all stages except the first *@
+                            @if (!isFirstStage)
+                            {
+                                <p class="queue-info @GetQueuePressureClass(stage.InputBackpressurePercentage)"
+                                   aria-label="Input queue: @stage.InputQueueDepth tasks of @stage.InputQueueCapacity capacity">
+                                    <strong>Input Queue:</strong> @stage.InputQueueDepth tasks of @stage.InputQueueCapacity
+                                    <span class="pressure-badge" aria-label="@stage.InputBackpressurePercentage percent capacity">@stage.InputBackpressurePercentage.ToString("F0")%</span>
+                                </p>
+                            }
+                            
+                            @* Show output queue for all stages except the last *@
+                            @if (!isLastStage)
+                            {
+                                <p class="queue-info @GetQueuePressureClass(stage.OutputBackpressurePercentage)"
+                                   aria-label="Output queue: @stage.OutputQueueDepth tasks of @stage.OutputQueueCapacity capacity">
+                                    <strong>Output Queue:</strong> @stage.OutputQueueDepth tasks of @stage.OutputQueueCapacity
+                                    <span class="pressure-badge" aria-label="@stage.OutputBackpressurePercentage percent capacity">@stage.OutputBackpressurePercentage.ToString("F0")%</span>
+                                </p>
+                            }
+                            
+                            <p><strong>Throughput:</strong> @stage.ThroughputPerMinute.ToString("F1") tasks/min</p>
+                        </div>
+                        <div class="worker-grid" role="list" aria-label="Workers in @stage.Name">
+                            @foreach (var worker in stage.Workers)
+                            {
+                                <div class="worker-indicator @GetHealthClass(worker.HealthState) @GetWorkerSpeedClass(worker.WorkerId)" 
+                                     title="@worker.WorkerId"
+                                     role="listitem"
+                                     aria-label="Worker @worker.WorkerId, status: @worker.HealthState">
+                                    @GetWorkerSpeedIcon(worker.WorkerId)
+                                </div>
+                            }
+                        </div>
+                    </div>
+                    
+                    @if (!isLastStage)
+                    {
+                        <div class="flow-arrow">→</div>
+                    }
+                }
+            </div>
+        </div>
+
+        @* Show bottleneck warnings dynamically for all stages *@
+        @for (int i = 0; i < _pipelineState.Stages.Count; i++)
+        {
+            var stage = _pipelineState.Stages[i];
+            var isFirstStage = i == 0;
+            var isLastStage = i == _pipelineState.Stages.Count - 1;
+            var stageNumber = i + 1;
+            
+            @* Check input queue bottleneck (for all except first stage) *@
+            @if (!isFirstStage && stage.InputBackpressurePercentage >= 60)
+            {
+                var percentage = stage.InputBackpressurePercentage;
+                var depth = stage.InputQueueDepth;
+                var capacity = stage.InputQueueCapacity;
+                var isCritical = percentage >= 90;
+                var severityClass = isCritical ? "bottleneck-critical" : "bottleneck-warning";
+                var severityLabel = isCritical ? "CRITICAL" : "Warning";
+                var icon = isCritical ? "🚨" : "⚠️";
+                var prevStageName = _pipelineState.Stages[i - 1].Name;
+                
+                <div class="bottleneck-indicator @severityClass" role="alert" aria-live="assertive">
+                    <span class="bottleneck-icon" aria-hidden="true">@icon</span>
+                    <div class="bottleneck-content">
+                        <strong>@stage.Name Input Bottleneck @severityLabel</strong>
+                        <p>Input queue at @percentage.ToString("F0")% capacity (@depth/@capacity tasks) - @stage.Name cannot keep up with @prevStageName</p>
+                    </div>
+                </div>
+            }
+            
+            @* Check output queue bottleneck (for all except last stage) *@
+            @if (!isLastStage && stage.OutputBackpressurePercentage >= 60)
+            {
+                var percentage = stage.OutputBackpressurePercentage;
+                var depth = stage.OutputQueueDepth;
+                var capacity = stage.OutputQueueCapacity;
+                var isCritical = percentage >= 90;
+                var severityClass = isCritical ? "bottleneck-critical" : "bottleneck-warning";
+                var severityLabel = isCritical ? "CRITICAL" : "Warning";
+                var icon = isCritical ? "🚨" : "⚠️";
+                var nextStageName = _pipelineState.Stages[i + 1].Name;
+                
+                <div class="bottleneck-indicator @severityClass" role="alert" aria-live="assertive">
+                    <span class="bottleneck-icon" aria-hidden="true">@icon</span>
+                    <div class="bottleneck-content">
+                        <strong>@stage.Name Output Bottleneck @severityLabel</strong>
+                        <p>Output queue at @percentage.ToString("F0")% capacity (@depth/@capacity tasks) - @nextStageName cannot keep up with @stage.Name</p>
+                    </div>
+                </div>
+            }
+        }
+    }
+    else
+    {
+        <p class="loading" role="status" aria-live="polite">Connecting to pipeline...</p>
+    }
+
+    <div class="connection-status @GetConnectionClass()" role="status" aria-live="polite" aria-label="SignalR connection status">
+        <strong>Connection:</strong> @_hubConnection?.State.ToString()
+        <span class="last-update" aria-label="Last update time">Last update: @_lastUpdate.ToString("HH:mm:ss")</span>
+    </div>
+</div>
+
+@code {
+    private HubConnection? _hubConnection;
+    private PipelineStateSnapshot? _pipelineState;
+    private DateTime _lastUpdate = DateTime.Now;
+    private bool _isProcessing = false;
+
+    protected override async Task OnInitializedAsync()
+    {
+        _hubConnection = new HubConnectionBuilder()
+            .WithUrl(NavigationManager.ToAbsoluteUri("/pipelineHub"))
+            .WithAutomaticReconnect()
+            .Build();
+
+        _hubConnection.On<PipelineStateSnapshot>("ReceivePipelineState", (state) =>
+        {
+            _pipelineState = state;
+            _lastUpdate = DateTime.Now;
+            InvokeAsync(StateHasChanged);
+        });
+
+        await _hubConnection.StartAsync();
+    }
+    
+    private async Task StopPipeline()
+    {
+        _isProcessing = true;
+        try
+        {
+            // Start shutdown asynchronously - it will take time to drain queues
+            await Orchestrator.ShutdownPipelineAsync();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error stopping pipeline: {ex.Message}");
+        }
+        finally
+        {
+            _isProcessing = false;
+            // Force UI update
+            await InvokeAsync(StateHasChanged);
+        }
+    }
+    
+    private async Task StartPipeline()
+    {
+        _isProcessing = true;
+        try
+        {
+            await Orchestrator.RestartPipelineAsync();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error starting pipeline: {ex.Message}");
+        }
+        finally
+        {
+            _isProcessing = false;
+        }
+    }
+
+    private string GetHealthClass(HealthState state) => state switch
+    {
+        HealthState.Healthy => "healthy",
+        HealthState.Degraded => "degraded",
+        HealthState.Unhealthy => "unhealthy",
+        _ => ""
+    };
+
+    private string GetHealthIcon(HealthState state) => state switch
+    {
+        HealthState.Healthy => "🟢",
+        HealthState.Degraded => "🟡",
+        HealthState.Unhealthy => "🔴",
+        _ => "⚪"
+    };
+
+    private string GetConnectionClass() => _hubConnection?.State switch
+    {
+        HubConnectionState.Connected => "connected",
+        HubConnectionState.Connecting or HubConnectionState.Reconnecting => "connecting",
+        _ => "disconnected"
+    };
+    
+    private string GetPipelineStateClass() => _pipelineState?.CurrentState switch
+    {
+        PipelineState.Running => "state-running",
+        PipelineState.ShuttingDown => "state-shutting-down",
+        PipelineState.Stopped => "state-stopped",
+        _ => ""
+    };
+    
+    private string GetBackpressureClass()
+    {
+        if (_pipelineState == null) return "";
+        
+        if (_pipelineState.BackpressurePercentage < 50)
+            return "backpressure-low";
+        else if (_pipelineState.BackpressurePercentage <= 50)
+            return "backpressure-medium";
+        else
+            return "backpressure-high";
+    }
+    
+    private string GetQueuePressureClass(double percentage)
+    {
+        if (percentage < 60)
+            return "queue-pressure-low";
+        else if (percentage < 90)
+            return "queue-pressure-medium";
+        else
+            return "queue-pressure-high";
+    }
+    
+    private string GetWorkerSpeedClass(string workerId)
+    {
+        // Check if worker ID contains "Generator", "Fast" or "Slow"
+        // Worker IDs are now in format: S{StageNum}-{StageName}-{Speed}-{Index}
+        if (workerId.Contains("Generator", StringComparison.OrdinalIgnoreCase))
+            return "generator";
+        else if (workerId.Contains("-Fast-", StringComparison.OrdinalIgnoreCase))
+            return "fast";
+        else if (workerId.Contains("-Slow-", StringComparison.OrdinalIgnoreCase))
+            return "slow";
+        return "";
+    }
+    
+    private string GetWorkerSpeedIcon(string workerId)
+    {
+        // Display lightning bolt for Fast workers, turtle for Slow workers, generator for Generator workers
+        // Worker IDs are now in format: S{StageNum}-{StageName}-{Speed}-{Index}
+        if (workerId.Contains("Generator", StringComparison.OrdinalIgnoreCase))
+            return "🎲"; // Dice for random task generation
+        else if (workerId.Contains("-Fast-", StringComparison.OrdinalIgnoreCase))
+            return "⚡";
+        else if (workerId.Contains("-Slow-", StringComparison.OrdinalIgnoreCase))
+            return "🐢";
+        return "⚪"; // Default for workers without designation
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_hubConnection is not null)
+        {
+            await _hubConnection.DisposeAsync();
+        }
+    }
+
+    [Inject]
+    private NavigationManager NavigationManager { get; set; } = default!;
+    
+    [Inject]
+    private IPipelineOrchestrator Orchestrator { get; set; } = default!;
+}
