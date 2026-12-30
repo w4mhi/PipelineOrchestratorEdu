@@ -1,529 +1,288 @@
-# Intelligent Pipeline Orchestrator
+# Pipeline Orchestrator
 
-> 🎓 **Educational Project** - This application is designed for learning about queues, backpressure, pipeline orchestration, real-time monitoring, and concurrent system design patterns.
+[![CI](https://github.com/w4mhi/PipelineOrchestratorEdu/actions/workflows/ci.yml/badge.svg)](https://github.com/w4mhi/PipelineOrchestratorEdu/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![.NET 9](https://img.shields.io/badge/.NET-9.0-512BD4)
 
-A real-time multi-stage data processing pipeline demonstrating queue management, backpressure mechanisms, health monitoring, priority-based task scheduling, and automatic load balancing. Built with .NET 9, Blazor Server, and SignalR.
+A small program for learning how a multi-stage processing pipeline behaves under load:
+bounded queues, backpressure, worker health, retries and a live dashboard. Tasks are
+generated, passed through two stages of workers, and everything that happens on the way
+is shown in the browser as it happens.
 
----
+It is a teaching project, built with .NET 9, Blazor Server, SignalR and
+`System.Threading.Channels`. It runs in one process, keeps everything in memory, and
+fails on purpose so that there is something to watch.
 
-## 📚 What You'll Learn
+![The dashboard: three stages with their workers and queues, and a bottleneck warning on the generator's full output queue](docs/images/dashboard.png)
 
-This project is an educational tool for understanding:
+## What you can learn from it
 
-### Queue Fundamentals
-- **Inter-stage queues**: How tasks flow between pipeline stages using bounded channels
-- **Queue depth monitoring**: Real-time tracking of pending tasks per queue
-- **Thread-safe operations**: Using `System.Threading.Channels` for concurrent access
-- **Bounded vs unbounded queues**: Understanding capacity limits and their impact
+| Topic | What to look at | Where in the code |
+|---|---|---|
+| Bounded queues | Each stage hands its work to the next through a bounded channel; a full channel makes the writer wait | `Services/PipelineOrchestratorService.cs` (`InitializeQueues`, `WriteToOutputQueueAsync`) |
+| Backpressure | Generators outrun the rest of the pipeline, their queue fills, and they are held back | `Workers/GenerateTaskAction.cs` |
+| Bottleneck detection | Queue fill levels, coloured at 60% and 90%, with a warning that names the slow stage | `Services/MetricsCollectorService.cs`, `Components/Pages/Dashboard.razor` |
+| Worker health | Healthy, degraded and unhealthy workers, from failed tasks and from missed heartbeats | `Workers/ProcessTaskAction.cs`, `Services/HealthMonitorService.cs` |
+| Retries and dead letters | A failed task returns to its queue; after three failures it is set aside | `Workers/ProcessTaskAction.cs` (`HandleTaskRetryOrDeadLetterAsync`) |
+| Pluggable stages | One worker class runs any stage; the stage's action is chosen in configuration | `Workers/GenericWorker.cs`, `Workers/WorkerFactory.cs`, `Workers/IWorkerAction.cs` |
+| Real-time UI | The server pushes a snapshot of the whole pipeline every 2 seconds | `Services/BroadcastService.cs`, `Hubs/PipelineHub.cs` |
+| Thread safety | Tests that hammer the queues from many threads | `PipelineOrchestrator.Tests/Concurrency/` |
 
-### Backpressure & Flow Control
-- **What is backpressure?**: When downstream consumers can't keep up with upstream producers
-- **Detection**: Monitoring queue depths to identify pressure points
-- **Response mechanisms**: Slowing down task generation when queues exceed thresholds
-- **Hysteresis**: Using different thresholds for activation vs deactivation to prevent oscillation
-
-### Pipeline Orchestration
-- **Multi-stage processing**: Tasks flowing through Generator → Processor → Aggregator stages
-- **Worker pools**: Multiple workers per stage with different capabilities
-- **Task routing**: Intelligent assignment based on priority, health, and availability
-- **Load balancing**: Distributing work evenly across healthy workers
-
-### Health Monitoring & Resilience
-- **Circuit breaker pattern**: Protecting the system from cascading failures
-- **Health states**: Healthy → Degraded → Unhealthy transitions
-- **Automatic recovery**: Workers self-heal without manual intervention
-- **Heartbeat monitoring**: Detecting failed workers via missed health checks
-
-### Real-Time Systems
-- **SignalR WebSockets**: Pushing state updates to dashboards every 2 seconds
-- **Blazor Server**: Interactive UI with server-side rendering
-- **Event-driven architecture**: Reacting to state changes in real-time
-
----
-
-## 🏗️ Architecture Overview
+## How the pipeline works
 
 ```
-┌─────────────────┐     ┌─────────────────┐     ┌─────────────────┐
-│   STAGE 1       │     │   STAGE 2       │     │   STAGE 3       │
-│   Generator     │────▶│   Processor     │────▶│   Aggregator    │
-│                 │     │                 │     │                 │
-│  🎲 2 workers   │     │  ⚡ 2 fast       │     │  🐢 2 workers    │
-│                 │     │  🐢 3 slow      │     │                 │
-└────────┬────────┘     └────────┬────────┘     └────────┬────────┘
-         │                       │                       │
-    Output Queue            Output Queue            Output Queue
-    (capacity: 5)          (capacity: 20)          (capacity: 20)
-         │                       │                       │
-         ▼                       ▼                       ▼
-    ┌─────────────────────────────────────────────────────────┐
-    │                    SignalR Hub                          │
-    │            (broadcasts every 2 seconds)                 │
-    └─────────────────────────────────────────────────────────┘
-                              │
-                              ▼
-    ┌─────────────────────────────────────────────────────────┐
-    │                  Blazor Dashboard                       │
-    │   • Pipeline visualization                              │
-    │   • Worker health indicators (🟢🟡🔴)                   │
-    │   • Queue depth monitors                                │
-    │   • Throughput metrics                                  │
-    │   • Bottleneck detection                                │
-    └─────────────────────────────────────────────────────────┘
+ Stage 1                     Stage 2                      Stage 3
+ Generator                   Fibonacci Calculator         Prime Calculator
+ 2 workers                   2 fast + 3 slow workers      1 fast + 2 slow workers
+     │                           ▲        │                    ▲
+     ▼                           │        ▼                    │
+ output queue ──one task──▶ input queue  output queue ──────▶ input queue
+ (holds 5)     per 500 ms   (holds 5)    (holds 20)           (holds 20)
+
+                    every 2 s: snapshot ──SignalR──▶ dashboard
 ```
 
-### Key Components
+1. **Generator.** Two workers each create a task every 100 to 500 ms. A task has a random
+   priority, which decides the size of its number range: High is 1 to 10,000, Medium is
+   1 to 25,000 and Low is 1 to 50,000.
+2. **Fibonacci Calculator.** A worker takes a task and computes the first Fibonacci
+   numbers of its range, pausing after each number. Fast workers pause 50 ms, slow
+   workers 50 to 200 ms.
+3. **Prime Calculator.** A worker finds up to 1,000 primes in the task's range. One task
+   in four fails before it starts. Slow workers pause 50 to 200 ms after each prime, so a
+   single task can keep one busy for a minute or more; the fast worker does not pause.
 
-| Component | Purpose | Learning Concept |
-|-----------|---------|------------------|
-| `PipelineOrchestratorService` | Central coordinator managing stages and routing | Orchestration patterns |
-| `GenericWorker` | Executes pluggable actions per stage | Strategy pattern |
-| `HealthMonitorService` | Tracks worker health with circuit breaker | Resilience patterns |
-| `BroadcastService` | Pushes state via SignalR | Real-time communication |
-| `MetricsCollectorService` | Calculates throughput and metrics | Observability |
+Between two stages a transfer loop moves one task at a time from the output queue to the
+next input queue, waiting 500 ms before each move. With the default settings that loop is
+slower than the generators, which is what makes the first queue fill up.
 
----
+All of these numbers come from `PipelineOrchestrator/appsettings.json`.
 
-## 🚀 Quick Start (5 Minutes)
+## Quick start
 
-### Prerequisites
-
-- [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0) (9.0.100 or later)
-- Modern web browser (Chrome, Edge, Firefox, or Safari)
-
-### Step 1: Clone & Build
+You need the [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0) (9.0.100 or
+later) and a browser.
 
 ```bash
-# Clone the repository
-git clone <repository-url>
-cd demo
-
-# Restore dependencies and build
-dotnet restore
-dotnet build
+git clone https://github.com/w4mhi/PipelineOrchestratorEdu.git
+cd PipelineOrchestratorEdu
+dotnet run --project PipelineOrchestrator
 ```
 
-Expected output:
+The program prints its stages and starts the workers:
+
 ```
-Build succeeded.
-    0 Warning(s)
-    0 Error(s)
+=== Worker Configuration ===
+Total Stages: 3
+Stage 1 (Generator): 2 workers (Type: Generator)
+Stage 2 (Fibonacci Calculator): 5 workers (Type: Fibonacci)
+Stage 3 (Prime Calculator): 3 workers (Type: Prime)
+===========================
 ```
 
-### Step 2: Run the Application
+Open **http://localhost:5176**. Within a few seconds the queues start to move.
+
+## Reading the dashboard
+
+- **Top row:** tasks per minute over the last 60 seconds, added up across the stages, and
+  the count of healthy and unhealthy workers.
+- **Stage boxes:** the stage's workers, its input and output queues (tasks waiting, and
+  the capacity), and its own tasks per minute.
+- **Queue colour:** green under 60% full, yellow from 60%, red from 90%. From 60% a
+  warning below the stages says which stage cannot keep up.
+- **Worker circles:** 🎲 generator, ⚡ fast, 🐢 slow. The ring and background show health:
+  healthy, degraded or unhealthy. Hover over a circle to see the worker's name.
+- **Stop Pipeline** lets the queues drain and then stops the workers. **Restart
+  Application**, which replaces it, starts them again.
+
+## Experiments
+
+### 1. Watch backpressure hold the generators back
+
+Start the program and look at Stage 1. Its output queue fills in about a second and turns
+red; the generators are now waiting for room. A generator that waits more than 3 seconds
+is shown as unhealthy until its task gets through.
+
+Then change one thing in `appsettings.json`, restart, and see where the queue builds up:
+
+- set `Queue.InterStageTransferDelayMs` to `0`;
+- raise Stage 1's `OutputQueueCapacity` from `5` to `50`;
+- raise `TaskGenerationMinDelayMs` and `TaskGenerationMaxDelayMs` to `2000` and `4000`.
+
+### 2. Failures, retries and health
+
+Watch Stage 3. A task that fails goes back to the stage's input queue and is tried again;
+after its third failure it goes to the dead-letter queue. The worker that failed turns
+degraded, and unhealthy after three failures in a row. Its next success makes it healthy
+again. The console log names each step.
+
+Set `Health.WorkerFailureProbability` to `0` for a pipeline that never fails, or to `0.6`
+to see workers spend most of their time unhealthy.
+
+### 3. Missed heartbeats
+
+A worker records a heartbeat when it picks up a task. The health monitor checks every
+5 seconds and marks a worker unhealthy when its last heartbeat is more than 15 seconds old
+(`Health.HealthCheckTimeoutSeconds`). The slow Stage 3 workers take longer than that on
+one task, so they turn red while they are in fact busy, and green when they finish.
+
+This is a false alarm, and a common one in real systems. Raise the timeout, or lower
+Stage 3's `SlowWorkerMaxDelayMs`, and it goes away.
+
+### 4. Add a task by hand
 
 ```bash
-cd PipelineOrchestrator
-dotnet run
-```
-
-Expected output:
-```
-info: Microsoft.Hosting.Lifetime[0]
-      Now listening on: http://localhost:5176
-info: PipelineOrchestrator.Workers.GenericWorker[0]
-      Worker Generator-1 started
-info: PipelineOrchestrator.Workers.GenericWorker[0]
-      Worker Generator-2 started
-...
-```
-
-### Step 3: Open Dashboard
-
-Open your browser and navigate to: **http://localhost:5176**
-
-You should see the pipeline dashboard with:
-- Three stages (Generator → Processor → Aggregator) visualized with flow arrows
-- Worker health indicators (🟢 green = healthy)
-- Real-time task processing
-- Throughput metrics updating every 2 seconds
-
-### Step 4: Watch it Work!
-
-The system will automatically:
-- Generate new tasks continuously
-- Assign tasks to workers based on priority
-- Display worker health changes (some workers will turn 🟡 or 🔴)
-- Show backpressure activating when queues fill up
-- Recover workers automatically after 15-20 seconds
-
-### Access Points
-
-| URL | Description |
-|-----|-------------|
-| http://localhost:5176 | Real-time dashboard |
-| http://localhost:5176/scalar/v1 | Interactive API documentation |
-| http://localhost:5176/api/pipeline/ready | Pre-demo health check |
-| http://localhost:5176/api/pipeline/reset | Reset pipeline state |
-
----
-
-## 🎯 Educational Experiments
-
-Try these experiments to understand the concepts:
-
-### Experiment 1: Observe Backpressure
-
-1. Open the dashboard at http://localhost:5176
-2. Watch Stage 2's queue depth increase
-3. When it exceeds the threshold (3 tasks), notice generators slow down
-4. Observe the bottleneck warning indicator activate
-
-**What you're learning**: How systems protect themselves from being overwhelmed
-
-### Experiment 2: Worker Failure and Recovery
-
-1. Watch workers transition through health states (🟢→🟡→🔴)
-2. Notice unhealthy workers stop receiving new tasks
-3. After 15-20 seconds, watch automatic recovery (🔴→🟡→🟢)
-4. See load rebalancing as recovered workers rejoin the pool
-
-**What you're learning**: Circuit breaker pattern and self-healing systems
-
-### Experiment 3: Queue Depth Analysis
-
-1. Monitor the queue depth displays for each stage
-2. Identify which stage has the highest queue depth (bottleneck)
-3. Compare input vs output queue depths for Stage 2
-4. Notice color changes: green (<60%), yellow (60-89%), red (≥90%)
-
-**What you're learning**: Bottleneck detection and capacity planning
-
-### Experiment 4: Throughput Comparison
-
-1. Watch the tasks/minute metric for each stage
-2. Compare Stage 1 generation rate vs Stage 2 processing rate
-3. Notice how backpressure maintains balance between stages
-
-**What you're learning**: Flow matching and sustainable throughput
-
-### Experiment 5: Manual Task Injection
-
-```bash
-# Inject a high-priority task
 curl -X POST http://localhost:5176/api/task \
   -H "Content-Type: application/json" \
-  -d '{
-    "priority": "High",
-    "computationalRange": { "start": 1, "end": 5000 }
-  }'
+  -d '{"priority": "High", "computationalRange": {"start": 1, "end": 5000}}'
 ```
 
-**What you're learning**: Priority-based scheduling and queue management
+The task goes into Stage 2's input queue and the reply describes it. When more than
+`Queue.BackpressureThreshold` tasks (3) are already waiting there, the reply is
+`503 System under high load` instead: the API refuses work that the pipeline cannot take.
 
----
-
-## 📊 Understanding the Dashboard
-
-### Pipeline Visualization
-- **Stage Boxes**: Show stage name, worker count, queue depth, and throughput
-- **Flow Arrows**: Indicate task flow between stages
-- **Worker Grid**: Each worker shows health indicator and speed type
-
-### Health Indicators
-| Icon | State | Description |
-|------|-------|-------------|
-| 🟢 | **Healthy** | Worker operating normally, accepting tasks |
-| 🟡 | **Degraded** | Worker experiencing issues, still accepting tasks |
-| 🔴 | **Unhealthy** | Worker failed, not accepting tasks (recovers in 15-20s) |
-
-### Worker Speed Icons
-| Icon | Type | Description |
-|------|------|-------------|
-| 🎲 | Generator | Creates new tasks with random priorities |
-| ⚡ | Fast | Processes tasks quickly (2-3s) |
-| 🐢 | Slow | Processes tasks slowly (6-10s) |
-
-### Queue Pressure Colors
-| Color | Pressure | Action |
-|-------|----------|--------|
-| Green | <60% | Normal operation |
-| Yellow | 60-89% | Warning - approaching capacity |
-| Red | ≥90% | Critical - backpressure active |
-
----
-
-## ⚙️ Configuration
-
-Edit `appsettings.json` to experiment with different scenarios:
-
-```json
-{
-  "Pipeline": {
-    "Stages": [
-      {
-        "StageNumber": 1,
-        "StageName": "Generator",
-        "FastWorkerCount": 2,
-        "TaskGenerationMinDelayMs": 100,
-        "TaskGenerationMaxDelayMs": 500,
-        "OutputQueueCapacity": 5
-      }
-    ],
-    "Queue": {
-      "BackpressureThreshold": 3,
-      "BackpressureResumeThreshold": 2
-    },
-    "Health": {
-      "WorkerFailureProbability": 0.25,
-      "WorkerRecoveryDelayMs": 17500
-    }
-  }
-}
-```
-
-### Key Parameters
-
-| Parameter | Description | Default | Recommended Range |
-|-----------|-------------|---------|-------------------|
-| `FastWorkerCount` | Fast workers per stage | 2 | 1-5 |
-| `SlowWorkerCount` | Slow workers per stage | 3 | 1-5 |
-| `TaskGenerationMinDelayMs` | Min delay between tasks | 100 | 50-500 |
-| `BackpressureThreshold` | Queue depth to slow generators | 3 | 3-50 |
-| `BackpressureResumeThreshold` | Queue depth to resume generators | 2 | 2-40 |
-| `WorkerFailureProbability` | % chance of failure | 0.25 (25%) | 0.05-0.30 |
-| `WorkerRecoveryDelayMs` | Time before recovery | 17500 | 5000-30000 |
-
-### Scenarios to Try
-
-| Scenario | Configuration Change | What Happens |
-|----------|---------------------|--------------|
-| **High Load** | Decrease `TaskGenerationMinDelayMs` to 50 | More backpressure events |
-| **Stable Workers** | Set `WorkerFailureProbability` to 0.05 | Fewer health transitions |
-| **Aggressive Backpressure** | Set `BackpressureThreshold` to 2 | Earlier flow control |
-| **Deep Queues** | Increase `OutputQueueCapacity` to 50 | More buffering before backpressure |
-
----
-
-## 📁 Project Structure
-
-```
-PipelineOrchestrator/
-├── Models/                    # Data entities (one class per file)
-│   ├── PipelineTask.cs        # Task definition with priority
-│   ├── WorkerInfo.cs          # Worker state and capabilities
-│   ├── HealthStatus.cs        # Health tracking
-│   ├── PipelineStage.cs       # Stage definition
-│   ├── QueueMetrics.cs        # Queue depth tracking
-│   ├── CircuitBreakerState.cs # Circuit breaker states
-│   └── ...                    # 20+ model files
-├── Services/                  # Core business logic
-│   ├── PipelineOrchestratorService.cs  # Central coordinator
-│   ├── HealthMonitorService.cs         # Health tracking
-│   ├── BroadcastService.cs             # SignalR broadcasting
-│   └── MetricsCollectorService.cs      # Throughput calculation
-├── Workers/                   # Worker implementations
-│   ├── GenericWorker.cs       # Pluggable worker executor
-│   ├── WorkerFactory.cs       # Worker creation
-│   ├── IWorkerAction.cs       # Action interface
-│   ├── GenerateTaskAction.cs  # Stage 1 action
-│   ├── ProcessTaskAction.cs   # Stage 2 action
-│   └── AggregateResultsAction.cs  # Stage 3 action
-├── Hubs/                      # SignalR real-time communication
-│   ├── PipelineHub.cs         # WebSocket hub
-│   └── IPipelineClient.cs     # Client interface
-├── Components/                # Blazor UI
-│   └── Pages/Dashboard.razor  # Main dashboard
-├── Controllers/               # REST API
-│   ├── PipelineController.cs  # Pipeline operations
-│   └── TaskController.cs      # Task injection
-└── wwwroot/                   # Static assets
-
-PipelineOrchestrator.Tests/
-├── Unit/                      # Unit tests (125 tests)
-├── Integration/               # End-to-end tests (14 tests)
-└── Concurrency/               # Thread-safety tests (9 tests)
-```
-
----
-
-## 🧪 Running Tests
+### 5. Stop, drain and reset
 
 ```bash
-# Run all tests (148 total)
-dotnet test
-
-# Run with verbose output
-dotnet test --logger "console;verbosity=detailed"
-
-# Run with coverage
-dotnet test /p:CollectCoverage=true /p:CoverletOutputFormat=opencover
-
-# Run specific test category
-dotnet test --filter "FullyQualifiedName~Unit"
-dotnet test --filter "FullyQualifiedName~Integration"
-dotnet test --filter "FullyQualifiedName~Concurrency"
-```
-
----
-
-## 🔧 Troubleshooting
-
-### Port Already in Use
-
-```bash
-# Find and kill process on port 5176
-lsof -ti:5176 | xargs kill -9
-
-# Or use a different port
-ASPNETCORE_URLS=http://localhost:5200 dotnet run
-```
-
-### Dashboard Not Updating
-
-1. Check browser console (F12) for SignalR errors
-2. Verify WebSocket support in your browser
-3. Hard refresh: Ctrl+Shift+R (Windows) or Cmd+Shift+R (Mac)
-
-### No Tasks Flowing
-
-This is normal at startup. Wait 5-10 seconds for:
-1. Workers to initialize
-2. Generators to create first tasks
-3. SignalR connection to establish
-
-### High Error Rates
-
-This is expected! The system simulates failures to demonstrate resilience. Workers will recover automatically. To reduce error rate:
-1. Edit `appsettings.json`
-2. Set `"WorkerFailureProbability": 0.05` (5% instead of 25%)
-3. Restart application
-
-### Application Won't Start
-
-1. Verify .NET version: `dotnet --version` (must be 9.0+)
-2. Clean and rebuild: `dotnet clean && dotnet build`
-3. Check for port conflicts: `lsof -i :5176`
-
----
-
-## ⚠️ Demo Limitations
-
-This is an educational demonstration with intentional constraints:
-
-### Architectural Limitations
-
-| Limitation | Reason | Production Alternative |
-|------------|--------|----------------------|
-| **In-Memory Only** | Simplifies setup, focuses on patterns | Database or message queue |
-| **Single Process** | No distributed complexity | Kubernetes, Service Fabric |
-| **Simulated Failures** | Demonstrates resilience without infra failures | Real health probes |
-| **No Authentication** | Focus on pipeline concepts | OAuth, API keys |
-| **Limited Scale** | ~100 concurrent tasks | Horizontal scaling |
-
-### Runtime Limitations
-
-| Limitation | Details |
-|------------|---------|
-| **Worker count fixed at startup** | Cannot add/remove workers at runtime without restart |
-| **No persistence** | Pipeline state lost on restart; use `/api/pipeline/reset` for clean restart |
-| **Memory-bound** | No disk overflow for large queue backlogs |
-
-### Demo-Specific Configuration
-
-| Aspect | Demo Value | Production Value |
-|--------|-----------|-----------------|
-| **Backpressure thresholds** | 3/2 tasks | 20/15+ |
-| **Failure probability** | 25% | <5% |
-| **Recovery delay** | 17.5s | <5s |
-
----
-
-## 📋 Pre-Demo Checklist
-
-Before each demo, verify:
-
-```bash
-# 1. Check port availability
-lsof -ti:5176 || echo "Port 5176 is available"
-
-# 2. Build the application
-dotnet build
-
-# 3. Start the application
-cd PipelineOrchestrator && dotnet run &
-
-# 4. Wait for startup (5 seconds)
-sleep 5
-
-# 5. Verify system is ready
-curl http://localhost:5176/api/pipeline/ready
-
-# 6. Optional: Reset for clean state
 curl -X POST http://localhost:5176/api/pipeline/reset
 ```
 
-- [ ] Port 5176 is available
-- [ ] Application builds without errors
-- [ ] Dashboard loads at http://localhost:5176
-- [ ] `/api/pipeline/ready` returns `ready: true`
-- [ ] Workers are registering (check console logs)
-- [ ] Tasks are flowing (queue depths changing)
-- [ ] SignalR connection established (no console errors)
+The pipeline stops taking new work, lets the queues drain, stops the workers and starts
+them again. The dashboard shows each state as it passes.
 
----
+## HTTP API
 
-## 🎯 Demo Talking Points
+| Method and path | Purpose |
+|---|---|
+| `GET /` | The dashboard |
+| `GET /scalar/v1` | API reference you can try requests from |
+| `GET /openapi/v1.json` | The OpenAPI document behind it |
+| `GET /api/pipeline/state` | `"Running"`, `"ShuttingDown"` or `"Stopped"` |
+| `GET /api/pipeline/ready` | `200` with worker counts when the pipeline runs, `503` when it does not |
+| `POST /api/pipeline/reset` | Shut down and start again |
+| `POST /api/pipeline/shutdown` | Drain the queues and stop the workers |
+| `POST /api/task` | Add a task to Stage 2 |
+| `GET /api/task/health` | Stage 2's worker count and queue depth |
 
-### Backpressure Thresholds
-> "The spec mentions thresholds of 20/15, but we've configured 3/2 for this demo so you can see backpressure activate quickly. In production, you'd tune these based on your actual processing capacity."
+The dashboard gets its data from the SignalR hub at `/pipelineHub`, which sends
+`ReceivePipelineState` with the full snapshot.
 
-### Worker Failure Simulation
-> "Workers have a 25% chance of failing each task - deliberately high to demonstrate the circuit breaker pattern. In production, this would be real failures from actual processing errors."
+## Configuration
 
-### Memory Limitations
-> "This demo stores only the last 30 events and 60 seconds of throughput history. For a 90-minute demo, this keeps memory bounded. Production systems would use persistent storage."
+Everything is in `PipelineOrchestrator/appsettings.json`, under `Pipeline`. Restart the
+program after a change.
 
----
+**Per stage** (`Stages`, two to ten of them, numbered from 1; the first must be a generator):
 
-## 🎓 Learning Resources
+| Setting | Meaning | Default |
+|---|---|---|
+| `StageName` | Name shown on the dashboard | |
+| `ActionName` | What the stage's workers do: `Generator`, `Fibonacci` or `Prime` | |
+| `FastWorkerCount`, `SlowWorkerCount` | Workers of each kind | 2 and 0, 2 and 3, 1 and 2 |
+| `TaskGenerationMinDelayMs`, `TaskGenerationMaxDelayMs` | Generator: pause between two tasks | 100, 500 |
+| `FastWorkerDelayMs` | Fast Fibonacci worker: pause after each number | 50 |
+| `SlowWorkerMinDelayMs`, `SlowWorkerMaxDelayMs` | Slow worker: pause after each number or prime | 50, 200 |
+| `OutputQueueCapacity` | Size of the stage's output queue and of the next stage's input queue | 5, 20, 20 |
 
-To deepen your understanding of the concepts demonstrated:
+**For the whole pipeline:**
 
-### Queue Theory
-- [System.Threading.Channels Documentation](https://docs.microsoft.com/en-us/dotnet/core/extensions/channels)
-- [Producer-Consumer Pattern](https://docs.microsoft.com/en-us/dotnet/standard/parallel-programming/how-to-implement-a-producer-consumer-dataflow-pattern)
+| Setting | Meaning | Default |
+|---|---|---|
+| `Queue.InterStageTransferDelayMs` | Wait before each task moves to the next stage | 500 |
+| `Queue.QueueWriteTimeoutMs` | How long a blocked write may take before the worker's health changes | 3000 |
+| `Queue.BackpressureThreshold` | Stage 2 queue depth above which `POST /api/task` answers 503 | 3 |
+| `Health.WorkerFailureProbability` | Share of Prime tasks that fail | 0.25 |
+| `Health.HealthCheckIntervalMs` | How often the health monitor looks at the workers | 5000 |
+| `Health.HealthCheckTimeoutSeconds` | Heartbeat age that makes a worker unhealthy | 15 |
+| `Tasks.MaxTaskRetries` | Failures before a task goes to the dead-letter queue | 3 |
+| `Tasks.HighPriorityRangeEnd`, `MediumPriorityRangeEnd`, `LowPriorityRangeEnd` | Number range by priority | 10000, 25000, 50000 |
+| `Tasks.MaxPrimesCalculated`, `Tasks.MaxPrimesStored` | Primes found per task, and how many are kept in the result | 1000, 100 |
+| `Monitoring.SignalRBroadcastIntervalMs` | Time between two dashboard updates | 2000 |
+| `Monitoring.ThroughputHistorySeconds` | Window for tasks per minute | 60 |
 
-### Resilience Patterns
-- [Circuit Breaker Pattern](https://docs.microsoft.com/en-us/azure/architecture/patterns/circuit-breaker)
-- [Retry Pattern](https://docs.microsoft.com/en-us/azure/architecture/patterns/retry)
+## Project layout
 
-### Real-Time Communication
-- [SignalR Documentation](https://docs.microsoft.com/en-us/aspnet/core/signalr/introduction)
-- [Blazor Server](https://docs.microsoft.com/en-us/aspnet/core/blazor/)
+```
+PipelineOrchestrator/
+  Program.cs          reads the configuration and creates one hosted worker per configured worker
+  Models/             tasks, workers, health, configuration, dashboard snapshots (one class per file)
+  Services/           orchestrator (queues, transfer, shutdown), health monitor, metrics, broadcast
+  Workers/            GenericWorker and the three actions it can run
+  Hubs/               SignalR hub
+  Controllers/        the HTTP API
+  Components/         the Blazor dashboard
+PipelineOrchestrator.Tests/
+  Unit/               125 tests
+  Integration/        14 tests of tasks flowing through real queues
+  Concurrency/        9 tests of the queues under parallel access
+specs/                the specification, plan and data model the project was built from
+docs/                 screenshot and notes for presenting the demo
+```
 
-### Distributed Systems
-- [Backpressure in Reactive Systems](https://www.reactivemanifesto.org/glossary#Back-Pressure)
-- [Flow Control Mechanisms](https://en.wikipedia.org/wiki/Flow_control_(data))
+Two class names are older than what the classes do: `ProcessTaskAction` is the `Prime`
+action and `AggregateResultsAction` is the `Fibonacci` action.
 
----
+## Tests
 
-## 📖 Additional Documentation
+```bash
+dotnet test                                        # all 148, about a minute and a half
+dotnet test --filter "FullyQualifiedName~.Unit."   # the fast ones
+```
 
-| Document | Description |
-|----------|-------------|
-| [spec.md](specs/001-pipeline-orchestrator/spec.md) | Complete feature specification |
-| [implementation.md](specs/001-pipeline-orchestrator/implementation.md) | Technical implementation details |
-| [data-model.md](specs/001-pipeline-orchestrator/data-model.md) | Entity definitions and relationships |
-| [plan.md](specs/001-pipeline-orchestrator/plan.md) | Architecture decisions |
-| [research.md](specs/001-pipeline-orchestrator/research.md) | Technology research and decisions |
+## What it does not do
 
----
+This is a demonstration. It has no persistence, no authentication, one process, and
+workers that are fixed at startup. Beyond that, the code is narrower than the
+[specification](specs/spec.md) in a few places that matter if you read it to learn:
 
-## 🤝 Contributing
+- **Queues are first in, first out.** A task's priority changes how much work it is, not
+  when it runs. The orchestrator can hold a high-priority task for the fastest idle
+  healthy worker and keep tasks away from unhealthy workers (`RequestTaskAsync`), but only
+  for `Prime` workers in stage 2. With the default configuration stage 2 runs `Fibonacci`,
+  so that code does not run.
+- **Health follows results, not time.** A worker recovers when a task succeeds. Nothing
+  recovers it after a delay.
+- **The circuit-breaker state is a label.** It is recorded next to the health state
+  (closed, half-open, open) and nothing acts on it.
+- **Backpressure is the bounded queue itself.** There is no threshold with hysteresis that
+  slows the generators.
+- **Seven settings are read by nothing:** `Queue.BackpressureResumeThreshold`,
+  `Queue.TaskDequeueDelayMs`, `Health.HealthCheckJitterPercent`,
+  `Health.MaxMissedHeartbeats`, `Health.WorkerRecoveryDelayMs`,
+  `Monitoring.MaxCompletedTasksStored` and `General.TaskGenerationIntervalMs`.
+- **A queue can show more tasks than it holds** ("6 tasks of 5"), because a write that is
+  waiting for room is counted too.
 
-This is an educational project. Feel free to:
-- Experiment with configurations
-- Add new worker actions
-- Enhance visualizations
-- Report issues or suggest improvements
+Each of these is a good exercise: the tests make it safe to try.
 
----
+## Troubleshooting
 
-## 📄 License
+- **Port 5176 is in use.** Run on another one:
+  `dotnet run --project PipelineOrchestrator -- --urls http://localhost:5200`.
+  Setting `ASPNETCORE_URLS` has no effect, because `appsettings.json` names the address.
+- **Many workers are red.** That is the demonstration. See experiments 2 and 3.
+- **Nothing moves after "Stop Pipeline".** That is the stopped state; press
+  **Restart Application** or call `POST /api/pipeline/reset`.
 
-MIT License - See LICENSE file for details
+## More documents
 
----
+| Document | Content |
+|---|---|
+| [specs/spec.md](specs/spec.md) | What the project set out to do |
+| [specs/plan.md](specs/plan.md), [specs/research.md](specs/research.md) | Design decisions and the options considered |
+| [specs/data-model.md](specs/data-model.md) | Entities and their relations |
+| [specs/contracts/api-contracts.md](specs/contracts/api-contracts.md) | HTTP and SignalR contracts |
+| [specs/implementation.md](specs/implementation.md) | Implementation notes |
+| [specs/constitution.md](specs/constitution.md) | The coding rules the code follows (explicit types, one class per file, and so on) |
+| [docs/demo-guide.md](docs/demo-guide.md) | Checklist and talking points for presenting it |
 
-**Built for learning** 📚 | **Explore, experiment, understand** 🔬
+## Further reading
+
+- [System.Threading.Channels](https://learn.microsoft.com/dotnet/core/extensions/channels)
+- [Circuit Breaker pattern](https://learn.microsoft.com/azure/architecture/patterns/circuit-breaker) and [Retry pattern](https://learn.microsoft.com/azure/architecture/patterns/retry)
+- [SignalR](https://learn.microsoft.com/aspnet/core/signalr/introduction) and [Blazor](https://learn.microsoft.com/aspnet/core/blazor/)
+- [Back-pressure in the Reactive Manifesto glossary](https://www.reactivemanifesto.org/glossary#Back-Pressure)
+
+## License
+
+[MIT](LICENSE)
