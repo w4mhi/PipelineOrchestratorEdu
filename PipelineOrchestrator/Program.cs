@@ -1,4 +1,5 @@
 using System;
+using System.Text.Json.Serialization;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.Configuration;
@@ -130,7 +131,12 @@ foreach (StageConfig stageConfig in config.Stages)
 }
 
 // Add services
-builder.Services.AddControllers();
+// Enums travel as names ("High", "Running") in requests and responses, as the API contract documents.
+builder.Services.AddControllers()
+    .AddJsonOptions(options => options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter()));
+builder.Services.ConfigureHttpJsonOptions(
+    options => options.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
+builder.Services.AddOpenApi();
 builder.Services.AddSignalR();
 builder.Services.AddRazorComponents()
     .AddInteractiveServerComponents();
@@ -171,7 +177,8 @@ app.MapHub<PipelineHub>("/pipelineHub");
 app.MapRazorComponents<App>()
     .AddInteractiveServerRenderMode();
 
-// Scalar API documentation
+// OpenAPI document at /openapi/v1.json, browsed with Scalar at /scalar/v1
+app.MapOpenApi();
 app.MapScalarApiReference();
 
 app.Run();
